@@ -3494,6 +3494,170 @@ if __name__ == "__main__":
 Al relanzar el entrenamiento bajo este marco termodinámico estricto, los registros de TensorBoard confirmaron una caída inicial drástica en la recompensa, demostrando que la IA se vio obligada a abandonar el atajo "Bang-Bang" e iniciar la optimización matemática de un perfil cinemático suave y compatible con el mundo real.
 
 
+---
+
+## 🖥️ Fase 21: Migración a Estación de Trabajo (RTX 5060 Ti Blackwell) y Actualización a Isaac Sim 5.1.0 (26-nov-2026)
+
+**Objetivo Principal:**
+Superar las limitaciones de hardware detectadas durante el entrenamiento masivo de la Fase 19 (estrangulamiento térmico con caída del RTF a $0.01\times$ y techo de 6 GB de VRAM en la laptop base), migrando el ecosistema completo hacia una estación de trabajo de escritorio dedicada. Esta fase documenta la reubicación del espacio de trabajo, la sanitización de rutas absolutas, la resolución de incompatibilidades binarias en la arquitectura NVIDIA Blackwell (`sm_120`) y la validación operativa del gemelo digital en **Isaac Sim 5.1.0**.
+
+### 21.1 Especificaciones de la Estación de Trabajo
+
+| Componente | Especificación |
+| :--- | :--- |
+| **Procesador** | Intel Core i5-13400 (10 núcleos físicos / 16 hilos) |
+| **Memoria RAM** | 64 GB DDR4 (64,044 MB) |
+| **GPU** | NVIDIA GeForce RTX 5060 Ti 16 GB GDDR7 (Arquitectura Blackwell, `sm_120`) |
+| **Sistema Operativo** | Ubuntu 22.04.5 LTS (Jammy Jellyfish), Kernel `6.8.0-149-generic` |
+| **Controlador NVIDIA** | `nvidia-driver-580-open` (`580.178.04`, CUDA `13.0`) |
+| **Motor de Simulación** | NVIDIA Isaac Sim `5.1.0.0` (Kit `107.3.3`, Warp `1.8.2`, Python `3.11.18`) |
+| **Middleware Robótico** | ROS 2 Humble Hawksbill (Python `3.10` del sistema) |
+
+### 21.2 Migración del Workspace, Sanitización de Rutas y Compilación en ROS 2
+
+El espacio de trabajo fue trasladado desde `/home/gerardo_emir/xarm_ws` hacia la estructura consolidada `~/CINVESTAV-EMIR/xarm_ws` bajo el usuario `emir-cacv-labo`.
+
+**1. Corrección de rutas absolutas heredadas:**
+La auditoría sobre el repositorio migrado detectó 90 referencias fijas al usuario anterior (`/home/gerardo_emir`) distribuidas en 44 archivos de texto, scripts Python, configuraciones de VS Code y descripciones URDF (`xarm5.urdf`). Se ejecutó un reemplazo automatizado sobre archivos de texto plano (omitiendo binarios `.pth`, `.usd` y `.stl`) hasta confirmar `0` coincidencias residuales.
+
+**2. Compilación selectiva en ROS 2 Humble:**
+Al compilar `~/CINVESTAV-EMIR/xarm_ws` con `colcon build` global, el compilador fallaba al intentar procesar plantillas internas de `IsaacLab` (paquete de plantilla `{{ name }}` con nombre de distribución inválido). Se resolvió restringiendo el árbol de compilación exclusivamente a los paquetes reales de ROS 2:
+
+```bash
+rm -rf ~/CINVESTAV-EMIR/xarm_ws/build ~/CINVESTAV-EMIR/xarm_ws/install ~/CINVESTAV-EMIR/xarm_ws/log
+source /opt/ros/humble/setup.bash
+cd ~/CINVESTAV-EMIR/xarm_ws
+colcon build --base-paths src/xarm_ros2 --symlink-install
+```
+
+La compilación finalizó sin errores con los 13 paquetes de ROS 2 activos (`xarm_description`, `xarm_msgs`, `xarm_sdk`, `xarm_api`, `xarm_controller`, `xarm_gazebo`, `xarm_moveit_config`, `xarm_moveit_servo`, `xarm_planner`, `d435i_xarm_setup`, `uf_ros_lib`, `mbot_demo` y `realsense_gazebo_plugin`).
+
+### 21.3 Diagnóstico de Fallo en Blackwell (`sm_120`) y Ajuste del Controlador NVIDIA
+
+**El Problema:**
+Al ejecutar `SimulationApp` (tanto en modo gráfico como *headless*), el simulador cerraba abruptamente con `Segmentation fault` tras inicializar los módulos base. El análisis del *backtrace* nativo (`carb.crashreporter-breakpad.plugin`) reveló dos factores convergentes:
+
+1. **Incompatibilidad de versión en Isaac Sim 4.5.0:** El motor Kit `106.5` es anterior a la capacidad de cómputo `12.0` (Blackwell) y fallaba al gestionar límites de *Ray Tracing* (`SceneDbContext : TLAS limit : valid true, within: false`).
+2. **Inestabilidad en rama experimental del controlador:** Incluso tras instalar Isaac Sim `5.1.0.0`, el controlador instalado inicialmente (`nvidia-driver-595-open`, versión `595.99.02`) producía una violación de segmento determinista dentro de `librtx.scenedb.plugin.so` al inicializar el renderizador Vulkan.
+
+**La Solución:**
+Se reemplazó la rama `595-open` por la rama de producción estable **`nvidia-driver-580-open`** (`580.178.04`), obligatoria en su variante de módulo de kernel abierto (`-open`) para GPUs serie RTX 50:
+
+```bash
+sudo apt remove -y nvidia-driver-595-open libnvidia-compute-595
+sudo apt autoremove -y
+sudo apt update
+sudo apt install -y nvidia-driver-580-open
+sudo reboot
+```
+
+Tras el reinicio, `nvidia-smi` confirmó la carga del controlador `580.178.04` con soporte nativo para la RTX 5060 Ti, eliminando por completo las violaciones de segmento en Vulkan.
+
+### 21.4 Configuración del Entorno Python 3.11 e Isaac Sim 5.1.0 (`~/isaac5_env`)
+
+Isaac Sim 5.1.0 requiere **Python 3.11**, mientras que ROS 2 Humble en Ubuntu 22.04 depende de **Python 3.10**. Para mantener ambos ecosistemas aislados sin alterar el intérprete del sistema:
+
+**1. Instalación de Python 3.11 y soporte gráfico (`tkinter`):**
+```bash
+sudo apt update && sudo apt install -y software-properties-common
+sudo add-apt-repository -y ppa:deadsnakes/ppa
+sudo apt update && sudo apt install -y python3.11 python3.11-venv python3.11-dev python3-tk
+```
+
+**2. Creación de `~/isaac5_env`, instalación de PyTorch (`cu128`) e Isaac Sim 5.1.0:**
+Se limpia `PYTHONPATH` durante las llamadas a `pip` para impedir la contaminación con paquetes de ROS 2 (Python 3.10).
+
+```bash
+python3.11 -m venv ~/isaac5_env
+~/isaac5_env/bin/pip install --upgrade pip
+
+# PyTorch 2.7.0 con soporte CUDA 12.8 (requerido para arquitectura sm_120)
+PYTHONPATH= ~/isaac5_env/bin/pip install torch==2.7.0+cu128 torchvision==0.22.0+cu128 \
+  --index-url [https://download.pytorch.org/whl/cu128](https://download.pytorch.org/whl/cu128)
+
+# Isaac Sim 5.1.0 completo
+PYTHONPATH= ~/isaac5_env/bin/pip install "isaacsim[all,extscache]==5.1.0.0" \
+  --extra-index-url [https://pypi.nvidia.com](https://pypi.nvidia.com)
+```
+
+**3. Fijación de dependencias científicas, librerías de RL y enlace de `IsaacLab`:**
+Se fijaron versiones compatibles con `isaacsim-kernel 5.1.0.0` (`numpy==1.26.0`, `torch==2.7.0+cu128`, `typing_extensions==4.12.2`) para evitar sobrescrituras introducidas por `pandas` y `stable-baselines3`:
+
+```bash
+PYTHONPATH= ~/isaac5_env/bin/pip install \
+  "torch==2.7.0+cu128" \
+  "numpy==1.26.0" \
+  "typing_extensions==4.12.2" \
+  "pandas==2.2.3" \
+  "opencv-python==4.11.0.86" \
+  "stable-baselines3<2.8" \
+  scipy matplotlib pyyaml gymnasium skrl \
+  --index-url [https://download.pytorch.org/whl/cu128](https://download.pytorch.org/whl/cu128) \
+  --extra-index-url [https://pypi.org/simple](https://pypi.org/simple)
+
+PYTHONPATH= ~/isaac5_env/bin/pip install --no-deps \
+  -e ~/CINVESTAV-EMIR/xarm_ws/IsaacLab/source/isaaclab \
+  -e ~/CINVESTAV-EMIR/xarm_ws/IsaacLab/source/isaaclab_assets \
+  -e ~/CINVESTAV-EMIR/xarm_ws/IsaacLab/source/isaaclab_rl \
+  -e ~/CINVESTAV-EMIR/xarm_ws/IsaacLab/source/isaaclab_tasks
+```
+
+Una vez validado `~/isaac5_env`, el entorno legado de Isaac Sim 4.5.0 se elimina mediante `rm -rf ~/isaac_env`.
+
+### 21.5 Protocolo de Arranque Rápido (Alias) y Validación Operativa
+
+Se añadieron atajos en `~/.bashrc` para alternar limpiamente entre el entorno de simulación/RL (Python 3.11) y el entorno de ROS 2 (Python 3.10):
+
+```bash
+alias isaac_on='deactivate 2>/dev/null || true; unset PYTHONPATH; source ~/isaac5_env/bin/activate'
+alias xarm_on='source /opt/ros/humble/setup.bash && source ~/CINVESTAV-EMIR/xarm_ws/install/setup.bash'
+```
+
+**Validación de inferencia Sim-to-Sim en Isaac Sim 5.1.0:**
+Se ejecutó el script de inferencia 6D en la nueva estación de trabajo:
+
+```bash
+isaac_on
+cd ~/CINVESTAV-EMIR/xarm_ws/src/xarm_ros2/xarm_description
+python ejecutar_politica_isaac_v3.3.py
+```
+
+* **Resultado:** Isaac Sim 5.1.0 inicializó en `7.88 s`, renderizó el gemelo digital del xArm5 en tiempo real sobre la RTX 5060 Ti, cargó los pesos `xarm5_policy_6D_v3.3.pth` junto con los parámetros de doble normalización Z-Score y ejecutó los 2,200 pasos de evaluación cerrando sin errores.
+* **Nota técnica (`isaacsim.ros2.bridge`):** En ejecución *standalone* desde Python, la extensión del puente ROS 2 permanece deshabilitada por defecto (generando advertencias no bloqueantes para nodos `ROS2PublishJointState`/`ROS2SubscribeJointState` incrustados en el USD). Para simulaciones autónomas de evaluación o RL esto no afecta la física; cuando se requiera telemetría ROS 2 en vivo, la extensión debe habilitarse explícitamente tras instanciar `SimulationApp`.
+
+*(Espacio reservado: Captura del visor 3D de Isaac Sim Python 5.1.0 ejecutando el gemelo digital del xArm5 sobre RTX 5060 Ti)*
+
+---
+
+## 🚀 Fase 22: Entrenamiento PPO 8D Escalado con Blindaje Termodinámico y Validación Sim-to-Real *(En curso)*
+
+**Objetivo Principal:**
+Retomar el entrenamiento de la arquitectura **8D nativa con blindaje termodinámico** diseñada al cierre de la Fase 20 —destinada a erradicar el control *Bang-Bang*— aprovechando los 16 GB de VRAM y el margen térmico de la RTX 5060 Ti bajo **Isaac Sim 5.1.0 / IsaacLab**, para obtener la política compliante definitiva apta para transferencia al manipulador físico UFACTORY xArm5.
+
+### 22.1 Adaptación del Módulo `rl_isaaclab` a Python 3.11 e Isaac Sim 5.1.0
+* **Estado:** `[Pendiente]`
+* Instalar `rl-games`, `tensorboard` y las dependencias de entrenamiento requeridas por `isaaclab_rl` dentro de `~/isaac5_env` respetando el fijado estricto de `torch==2.7.0+cu128` y `numpy==1.26.0`.
+* Verificar la compatibilidad de los módulos `xarm_action_term_8d.py`, `force_registry.py`, `xarm5_env_cfg.py`, `train_ppo.py` y `resume_ppo.py` con la versión instalada de `isaaclab` (`0.54.4`) bajo Python 3.11.
+* Confirmar que las rutas de `norm_params_X_v3.3.npy`, `norm_params_Y_v3.3.npy`, `xarm5.usd` y los checkpoints `.pth` apunten a `~/CINVESTAV-EMIR/xarm_ws/...`.
+
+### 22.2 Escalamiento de Entornos Vectorizados y Entrenamiento Masivo (RTX 5060 Ti)
+* **Estado:** `[Pendiente]`
+* Escalar `num_envs` en `XArm5SceneCfg` (incrementando la paralelización desde los 16 robots originales de la laptop hacia 64 o 128 instancias simultáneas) y recalibrar `minibatch_size` manteniendo la divisibilidad exacta con `num_actors * horizon_length`.
+* Ejecutar `train_ppo.py --headless` con las penalizaciones de suavizado (`castigo_jerk=-5.0`, `castigo_magnitud=-1.0`, `castigo_dinamico=-2.0`) y los hiperparámetros enfriados (`learning_rate=1e-4`, `kl_threshold=0.005`), monitoreando la estabilidad del RTF, las temperaturas de GPU/CPU y las curvas en TensorBoard.
+
+### 22.3 Validación Analítica Offline y Pruebas de Generalización Ciega
+* **Estado:** `[Pendiente]`
+* Ejecutar `validacion_offline_ppo.py` sobre trayectorias experimentales no vistas durante el entrenamiento para generar la matriz de validación 3x3 (L1, L2, RMSE y deriva acumulada normalizada), verificando la desaparición de las oscilaciones de alta frecuencia (*Bang-Bang*) en las 8 salidas.
+* Ejecutar los ensayos interactivos en `play_ppo.py`:
+  * **Ensayo de Fuerza Nula ($\mathbf{F} = \mathbf{0}$):** Verificar invarianza estática del efector final (ausencia de memorización temporal).
+  * **Ensayo de Perturbación Externa:** Verificar respuesta compliante proporcional a los esfuerzos aplicados y suavidad en los perfiles $Vel_{filt}$ y $Acc_{filt}$.
+
+### 22.4 Integración del Puente ROS 2 en Isaac Sim 5.1.0 y Despliegue Sim-to-Real
+* **Estado:** `[Pendiente]`
+* Habilitar programáticamente la extensión `isaacsim.ros2.bridge` en el entorno de evaluación para validar la comunicación bidireccional en lazo cerrado con los nodos de ROS 2 Humble.
+* Exportar el checkpoint final del Actor 8D y definir los límites de saturación de seguridad (velocidad, aceleración y espacio de trabajo cartesiano) para las pruebas experimentales sobre el UFACTORY xArm5 físico.
+
+
 
 
 
